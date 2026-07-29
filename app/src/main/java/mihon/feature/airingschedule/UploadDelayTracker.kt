@@ -3,6 +3,7 @@ package mihon.feature.airingschedule
 import android.util.Log
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
@@ -85,7 +86,9 @@ class UploadDelayTracker {
 
     private fun saveData(data: CompactData) {
         fun pairsToJsonArray(pairs: List<Pair<Int, Int>>): JsonArray = buildJsonArray {
-            pairs.forEach { (h, d) -> add(buildJsonArray { add(h); add(d) }) }
+            pairs.forEach { (h, d) ->
+                add(buildJsonArray { add(JsonPrimitive(h)); add(JsonPrimitive(d)) })
+            }
         }
         val obj = buildJsonObject {
             put("src", data.sourceId)

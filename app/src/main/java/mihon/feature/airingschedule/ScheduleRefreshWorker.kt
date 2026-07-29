@@ -11,6 +11,7 @@ import androidx.work.WorkerParameters
 import eu.kanade.domain.anime.model.toSAnime
 import eu.kanade.domain.source.service.SourcePreferences
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -133,7 +134,7 @@ class ScheduleRefreshWorker(
         }
 
         // Persist the updated ordered list.
-        val updatedJson = buildJsonArray { storedOrdered.forEach { add(it) } }.toString()
+        val updatedJson = buildJsonArray { storedOrdered.forEach { add(JsonPrimitive(it)) } }.toString()
         prefs.pinnedSourcesOrdered().set(updatedJson)
 
         // The first element is the first-ever-pinned source.
