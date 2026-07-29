@@ -88,6 +88,42 @@ jobs:
             -x testPreviewUnitTest \
             -x lint 2>&1
 
+      # ── Preserve R8 diagnostics ──────────────────────────────────────────
+      # R8 writes these files under app/build/outputs/mapping/preview.
+      # They are uploaded as an Actions artifact for review and are not added
+      # to the public APK release.
+      - name: Collect R8 and resource-shrinker reports
+        run: |
+          set -e
+          REPORT_DIR="r8-reports"
+          mkdir -p "$REPORT_DIR"
+          MAPPING_DIR="app/build/outputs/mapping/preview"
+
+          if [ -d "$MAPPING_DIR" ]; then
+            cp -a "$MAPPING_DIR"/. "$REPORT_DIR"/
+          fi
+
+          # Keep a manifest even if a future AGP/R8 version changes a filename.
+          {
+            echo "Build: preview"
+            echo "Variant: armeabi-v7a split"
+            echo "Commit: $GITHUB_SHA"
+            echo
+            echo "Collected output files:"
+            find "$MAPPING_DIR" -maxdepth 1 -type f -printf '%f\n' 2>/dev/null | sort || true
+          } > "$REPORT_DIR/README.txt"
+
+          echo "R8 report files:"
+          find "$REPORT_DIR" -type f -printf '%p (%s bytes)\n' | sort
+
+      - name: Upload R8 reports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: r8-reports-${{ github.event.inputs.tag_name }}
+          path: r8-reports
+          if-no-files-found: error
+          retention-days: 90
+
       # ── Rename & checksum ─────────────────────────────────────────────────
       - name: Rename APK and compute SHA-256
         id: apk_info
