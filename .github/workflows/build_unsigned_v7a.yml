@@ -1,0 +1,151 @@
+name: Build Unsigned armeabi-v7a APK
+
+# Triggered manually from GitHub Actions → "Run workflow"
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (e.g. v7a-stable-1)'
+        required: true
+        default: 'v7a-stable-1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write   # needed to create the GitHub Release
+
+jobs:
+  build-unsigned-v7a:
+    name: Build unsigned armeabi-v7a APK
+    runs-on: ubuntu-24.04
+
+    steps:
+      # ── Checkout ──────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 0
+
+      # ── Java ──────────────────────────────────────────────────────────────
+      - name: Set up JDK 17
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          java-version: 17
+          distribution: temurin
+
+      # ── Stub files required by the build (no Google/Firebase keys needed) ─
+      - name: Write stub google-services.json
+        # Firebase is NOT enabled (no -Pinclude-telemetry flag), but the file must
+        # exist so the Gradle source set does not throw a missing-resource error.
+        run: |
+          cat > app/google-services.json << 'EOF'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "anikku-unsigned-build",
+              "storage_bucket": "anikku-unsigned-build.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                  "android_client_info": { "package_name": "app.anikku" }
+                },
+                "oauth_client": [],
+                "api_key": [{ "current_key": "UNSIGNED_BUILD_STUB" }],
+                "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
+
+      - name: Write stub client_secrets.json
+        run: |
+          mkdir -p app/src/main/assets
+          echo '{}' > app/src/main/assets/client_secrets.json
+
+      # ── Gradle ────────────────────────────────────────────────────────────
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+
+      # ── Build ─────────────────────────────────────────────────────────────
+      # Flags used:
+      #   -Pdisable-code-shrink   → skip ProGuard/R8 (avoids needing full mapping for unsigned builds)
+      #   NO -Pinclude-telemetry  → Firebase / Crashlytics plugins are NOT applied
+      #   NO -Penable-updater     → updater module disabled
+      # The release build type has no signingConfig set, so the output is unsigned.
+      # splits.abi is already configured in build.gradle.kts to produce per-ABI APKs;
+      # we rename only the armeabi-v7a one for the release.
+      - name: Build unsigned release APK (armeabi-v7a)
+        run: |
+          ./gradlew :app:assembleRelease \
+            -Pdisable-code-shrink \
+            --no-daemon \
+            -x testReleaseUnitTest \
+            -x lint 2>&1
+
+      # ── Rename & checksum ─────────────────────────────────────────────────
+      - name: Rename APK and compute SHA-256
+        id: apk_info
+        run: |
+          set -e
+          APK_PATH=$(find app/build/outputs/apk/release -name "*armeabi-v7a*" | head -1)
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: armeabi-v7a APK not found. Available files:"
+            find app/build/outputs/apk/release -type f
+            exit 1
+          fi
+          OUTPUT_NAME="Anikku-unsigned-armeabi-v7a-${{ github.event.inputs.tag_name }}.apk"
+          mv "$APK_PATH" "$OUTPUT_NAME"
+          SHA=$(sha256sum "$OUTPUT_NAME" | awk '{ print $1 }')
+          echo "APK_FILE=$OUTPUT_NAME"    >> $GITHUB_OUTPUT
+          echo "APK_SHA256=$SHA"          >> $GITHUB_OUTPUT
+          echo "Renamed APK: $OUTPUT_NAME"
+          echo "SHA-256: $SHA"
+
+      # ── Upload artifact (always available even without a release) ─────────
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.apk_info.outputs.APK_FILE }}
+          path: ${{ steps.apk_info.outputs.APK_FILE }}
+          retention-days: 30
+
+      # ── Create / update GitHub Release ────────────────────────────────────
+      - name: Create GitHub Release and upload APK
+        uses: softprops/action-gh-release@6cbd405e2c4e67a21c47fa9e383d020e4e28b836 # v2.3.3
+        with:
+          tag_name: ${{ github.event.inputs.tag_name }}
+          name: Anikku Modified – ${{ github.event.inputs.tag_name }} (unsigned armeabi-v7a)
+          body: |
+            ## Anikku Modified — Unsigned armeabi-v7a Build
+
+            > ⚠️ This is an **unofficial**, **unsigned** build of anikku with custom modifications.
+            > It is not affiliated with the official anikku project.
+            > Install at your own risk; you may need to enable "Install from unknown sources".
+
+            ### Modifications included
+            - All 25 files from PR #264 (Airing Schedule feature)
+            - Upload delay & refresh interval now also shift the **fixed air-time badge** (not just the countdown)
+            - Auto upload-delay tracking uses only the **first pinned extension** exclusively
+            - Background delay data collection runs 24/7 (15-min WorkManager interval)
+            - Compact time-series storage: 14-day active window + 7-day grace, under 4 KB total
+            - Alarms (bell notifications) fire at the delay-adjusted time
+
+            ### Install
+            Download `${{ steps.apk_info.outputs.APK_FILE }}` below.
+
+            | Variant | SHA-256 |
+            |---------|---------|
+            | armeabi-v7a (unsigned) | `${{ steps.apk_info.outputs.APK_SHA256 }}` |
+
+          files: ${{ steps.apk_info.outputs.APK_FILE }}
+          draft: false
+          prerelease: true
+          token: ${{ secrets.GITHUB_TOKEN }}
