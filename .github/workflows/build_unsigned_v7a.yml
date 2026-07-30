@@ -1,13 +1,13 @@
-name: Build Signed armeabi-v7a APK
+name: Build Unsigned armeabi-v7a APK
 
 # Triggered manually from GitHub Actions → "Run workflow"
 on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (e.g. v7a-stable-2)'
+        description: 'Release tag (e.g. v7a-unsigned-1)'
         required: true
-        default: 'v7a-stable-2'
+        default: 'v7a-unsigned-1'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,8 +17,8 @@ permissions:
   contents: write   # needed to create the GitHub Release
 
 jobs:
-  build-signed-v7a:
-    name: Build signed armeabi-v7a APK
+  build-unsigned-v7a:
+    name: Build unsigned armeabi-v7a APK
     runs-on: ubuntu-24.04
 
     steps:
@@ -73,31 +73,31 @@ jobs:
         uses: gradle/actions/wrapper-validation@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
 
       # ── Build ─────────────────────────────────────────────────────────────
-      # Build type: "preview"
-      #   - Inherits release settings → R8/minification ON (much smaller APK)
-      #   - signingConfig = debug.signingConfig  → auto-signed, installable on any device
-      #   - applicationId: app.anikku.beta  (can coexist alongside official Anikku)
-      #   - versionNameSuffix: -<commitCount>-beta
-      #   - NO -Pdisable-code-shrink  → ProGuard/R8 runs, typical size ~15–25 MB
+      # Build type: "release"
+      #   - R8/minification ON (isMinifyEnabled = Config.enableCodeShrink = true
+      #     because -Pdisable-code-shrink is NOT passed)
+      #   - NO signingConfig on the release build type → produces a truly
+      #     UNSIGNED APK (no keystore, no debug key)
+      #   - applicationId: app.anikku  (same as official Anikku)
       #   - NO -Pinclude-telemetry    → Firebase/Crashlytics NOT applied
       #   - NO -Penable-updater       → updater module disabled
-      - name: Build signed preview APK (armeabi-v7a)
+      - name: Build unsigned release APK (armeabi-v7a)
         run: |
-          ./gradlew :app:assemblePreview \
+          ./gradlew :app:assembleRelease \
             --no-daemon \
-            -x testPreviewUnitTest \
+            -x testReleaseUnitTest \
             -x lint 2>&1
 
       # ── Preserve R8 diagnostics ──────────────────────────────────────────
-      # R8 writes these files under app/build/outputs/mapping/preview.
-      # They are uploaded as an Actions artifact for review and are not added
-      # to the public APK release.
+      # R8 writes mapping.txt, seeds.txt, usage.txt, and the resource shrinker
+      # log under app/build/outputs/mapping/release. Uploaded as a separate
+      # Actions artifact so they can be reviewed without downloading the APK.
       - name: Collect R8 and resource-shrinker reports
         run: |
           set -e
           REPORT_DIR="r8-reports"
           mkdir -p "$REPORT_DIR"
-          MAPPING_DIR="app/build/outputs/mapping/preview"
+          MAPPING_DIR="app/build/outputs/mapping/release"
 
           if [ -d "$MAPPING_DIR" ]; then
             cp -a "$MAPPING_DIR"/. "$REPORT_DIR"/
@@ -105,7 +105,7 @@ jobs:
 
           # Keep a manifest even if a future AGP/R8 version changes a filename.
           {
-            echo "Build: preview"
+            echo "Build: release (unsigned)"
             echo "Variant: armeabi-v7a split"
             echo "Commit: $GITHUB_SHA"
             echo
@@ -129,13 +129,13 @@ jobs:
         id: apk_info
         run: |
           set -e
-          APK_PATH=$(find app/build/outputs/apk/preview -name "*armeabi-v7a*" | head -1)
+          APK_PATH=$(find app/build/outputs/apk/release -name "*armeabi-v7a*" | head -1)
           if [ -z "$APK_PATH" ]; then
             echo "ERROR: armeabi-v7a APK not found. Available files:"
-            find app/build/outputs/apk/preview -type f
+            find app/build/outputs/apk/release -type f
             exit 1
           fi
-          OUTPUT_NAME="Anikku-signed-armeabi-v7a-${{ github.event.inputs.tag_name }}.apk"
+          OUTPUT_NAME="Anikku-unsigned-armeabi-v7a-${{ github.event.inputs.tag_name }}.apk"
           cp "$APK_PATH" "$OUTPUT_NAME"
           SHA=$(sha256sum "$OUTPUT_NAME" | awk '{ print $1 }')
           echo "APK_FILE=$OUTPUT_NAME"    >> $GITHUB_OUTPUT
@@ -158,13 +158,15 @@ jobs:
         uses: softprops/action-gh-release@6cbd405e2c4e67a21c47fa9e383d020e4e28b836 # v2.3.3
         with:
           tag_name: ${{ github.event.inputs.tag_name }}
-          name: Anikku Modified – ${{ github.event.inputs.tag_name }} (signed armeabi-v7a)
+          name: Anikku Modified – ${{ github.event.inputs.tag_name }} (unsigned armeabi-v7a)
           body: |
-            ## Anikku Modified — Signed armeabi-v7a Build
+            ## Anikku Modified — Unsigned armeabi-v7a Build
 
             > ⚠️ This is an **unofficial** build of Anikku with custom modifications.
             > It is not affiliated with the official Anikku project.
             > Enable "Install from unknown sources" in your Android settings before installing.
+            > Because this APK is unsigned you must sign it yourself with `apksigner` or
+            > `jarsigner` before Android will install it (Android requires all APKs to be signed).
 
             ### What's included
             - All 25 files from PR #264 (Airing Schedule feature)
@@ -173,20 +175,29 @@ jobs:
             - Background delay data collection runs 24/7 (15-min WorkManager interval)
             - Compact time-series storage: 14-day active window + 7-day grace, under 4 KB total
             - Alarms (bell notifications) fire at the delay-adjusted time
+            - Full AiList GraphQL schedule with paginated fetch + retry/backoff
+            - Notification system uses AlarmManager for precise per-episode alarms
+
+            ### Bug fixes applied
+            - AiringScheduleRepository: full GraphQL implementation (was stub)
+            - ScheduleRefreshWorker: delay computed from uploadDate, not nowEpoch
+            - ScheduleDataRefreshWorker: correct worker class in PeriodicWorkRequestBuilder
+            - UploadDelayTracker: persisted via SharedPreferences compact JSON
+            - EpisodeBell: dead complementaryColor() code removed
+            - Notification system redesigned with AlarmManager (no WorkManager tag bugs)
+
+            ### R8 / shrinking
+            - R8 full-mode enabled (`isMinifyEnabled = true`, `isShrinkResources = true`)
+            - Mapping + resource-shrinker reports uploaded as a separate Actions artifact
+              named `r8-reports-${{ github.event.inputs.tag_name }}`
 
             ### Install notes
-            - **Package name:** `app.anikku.beta` — can be installed alongside official Anikku
-            - **Signed with:** auto-generated debug keystore (standard Android development key)
-            - ⚠️ Each build is signed with a **new** key. To install a newer build, **uninstall first**.
-
-            ### Install steps
-            1. Enable *Install from unknown sources* (Settings → Apps → Special app access)
-            2. Download the APK below
-            3. Open the APK file and tap Install
+            - **Package name:** `app.anikku`
+            - **Signing:** APK is unsigned — sign with your own keystore before installing
 
             | Variant | SHA-256 |
             |---------|---------|
-            | armeabi-v7a (signed) | `${{ steps.apk_info.outputs.APK_SHA256 }}` |
+            | armeabi-v7a (unsigned) | `${{ steps.apk_info.outputs.APK_SHA256 }}` |
 
           files: ${{ steps.apk_info.outputs.APK_FILE }}
           draft: false
