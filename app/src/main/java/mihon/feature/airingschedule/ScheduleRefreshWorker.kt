@@ -10,6 +10,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import eu.kanade.domain.anime.model.toSAnime
 import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.tachiyomi.source.CatalogueSource
+import eu.kanade.tachiyomi.source.Source
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -168,9 +170,25 @@ class ScheduleRefreshWorker(
     }
 
     /**
-     * For each aired entry, finds the matching anime in the library (already filtered to the
-     * tracked source) and measures the actual upload delay by querying the source's episode list.
-     * Caps the total number of source calls per run to avoid exceeding the WorkManager window.
+     * Collects upload-delay observations for this run.
+     *
+     * Strategy (in priority order):
+     *
+     * 1. **Latest-feed scan** — cast the source to [CatalogueSource] and page through
+     *    [CatalogueSource.getLatestUpdates]. Each `SAnime` returned carries the source's own
+     *    canonical URL, so we can match it against library anime by URL (exact match, no title
+     *    ambiguity). This is the primary path because it directly surfaces what the source
+     *    considers "recently uploaded" and avoids the romanisation-mismatch problem that
+     *    plagues title-based matching.
+     *
+     * 2. **Title-match fallback** — for sources that do not expose a Latest feed
+     *    ([CatalogueSource.supportsLatest] == false) or when the feed scan produced no
+     *    observations, the worker falls back to the original approach: for each schedule entry
+     *    find library anime whose stored title matches one of the AniList title candidates, then
+     *    call [getEpisodeList] directly on that anime.
+     *
+     * Both paths share the same [MAX_SOURCE_CALLS_PER_RUN] budget so neither can stall
+     * WorkManager.
      */
     private suspend fun collectDelayObservations(
         airedEntries: List<AiringScheduleEntry>,
@@ -180,18 +198,101 @@ class ScheduleRefreshWorker(
         val observations = mutableListOf<Pair<String, Long>>()
         var sourceCallsThisRun = 0
 
-        for (entry in airedEntries) {
-            if (sourceCallsThisRun >= MAX_SOURCE_CALLS_PER_RUN) break
-            val matches = matchingLibraryAnime(entry, libraryAnime)
-            for (anime in matches) {
+        // All library anime are on the same tracked source (filtered by caller).
+        val trackedSource = libraryAnime.firstOrNull()?.let { sourceManager.get(it.source) }
+
+        // ── Primary path: Latest-feed scan ──────────────────────────────────
+        if (trackedSource != null) {
+            val (latestObs, latestCalls) = scanLatestFeedForDelays(
+                source = trackedSource,
+                libraryByUrl = libraryAnime.associateBy { it.url },
+                airedEntries = airedEntries,
+                maxSourceCalls = MAX_SOURCE_CALLS_PER_RUN,
+            )
+            observations.addAll(latestObs)
+            sourceCallsThisRun += latestCalls
+        }
+
+        // ── Fallback path: title-match + getEpisodeList ──────────────────────
+        // Run when the source has no Latest feed or when the feed scan found nothing,
+        // so we still collect data for extensions that don't support getLatestUpdates.
+        if (observations.isEmpty()) {
+            for (entry in airedEntries) {
                 if (sourceCallsThisRun >= MAX_SOURCE_CALLS_PER_RUN) break
-                sourceCallsThisRun++
-                observeUploadDelay(sourceManager, anime, entry)?.let { delayMinutes ->
-                    observations.add(anime.source.toString() to delayMinutes)
+                val matches = matchingLibraryAnime(entry, libraryAnime)
+                for (anime in matches) {
+                    if (sourceCallsThisRun >= MAX_SOURCE_CALLS_PER_RUN) break
+                    val source = sourceManager.get(anime.source) ?: continue
+                    sourceCallsThisRun++
+                    observeUploadDelay(source, anime, entry)?.let { delayMinutes ->
+                        observations.add(anime.source.toString() to delayMinutes)
+                    }
                 }
             }
         }
         return observations
+    }
+
+    /**
+     * Pages through [CatalogueSource.getLatestUpdates] and records a delay observation
+     * for every library anime that appears there with a recently-aired episode.
+     *
+     * Matching is done by **URL** (`sAnime.url == libraryAnime.url`), which is the
+     * extension's own canonical identifier for an anime and is unaffected by the
+     * title romanisation differences between AniList and the source.
+     *
+     * Returns a pair of (observations, numberOfSourceCallsMade) so the caller can
+     * account for them in the shared [MAX_SOURCE_CALLS_PER_RUN] budget.
+     */
+    private suspend fun scanLatestFeedForDelays(
+        source: Source,
+        libraryByUrl: Map<String, Anime>,
+        airedEntries: List<AiringScheduleEntry>,
+        maxSourceCalls: Int,
+    ): Pair<List<Pair<String, Long>>, Int> {
+        val catalogueSource = source as? CatalogueSource ?: return emptyList<Pair<String, Long>>() to 0
+        if (!catalogueSource.supportsLatest) return emptyList<Pair<String, Long>>() to 0
+
+        val observations = mutableListOf<Pair<String, Long>>()
+        var callsUsed = 0
+        var page = 1
+
+        while (callsUsed < maxSourceCalls) {
+            // Each getLatestUpdates call counts as one source call.
+            val animesPage = runCatching {
+                catalogueSource.getLatestUpdates(page)
+            }.getOrNull() ?: break
+            callsUsed++
+
+            for (sAnime in animesPage.animes) {
+                // URL-based lookup: exact match against the extension's own identifier.
+                val libraryAnime = libraryByUrl[sAnime.url] ?: continue
+                if (callsUsed >= maxSourceCalls) break
+
+                // Fetch the full episode list for the matched library anime.
+                // Use the fully-initialised library domain model (via toSAnime()) rather than
+                // the bare SAnime from the feed, which may have minimal fields populated.
+                val episodes = runCatching {
+                    source.getEpisodeList(libraryAnime.toSAnime())
+                }.getOrNull() ?: continue
+                callsUsed++
+
+                for (entry in airedEntries) {
+                    val ep = episodes.firstOrNull { abs(it.episode_number - entry.episode) < 0.01f }
+                        ?: continue
+                    val uploadDate = ep.date_upload
+                    if (uploadDate <= 0L) continue
+                    val delayMinutes = (uploadDate / 1000L - entry.airingAt) / 60L
+                    if (delayMinutes in -60L..(24 * 60L)) {
+                        observations.add(libraryAnime.source.toString() to delayMinutes)
+                    }
+                }
+            }
+
+            if (!animesPage.hasNextPage) break
+            page++
+        }
+        return observations to callsUsed
     }
 
     private fun matchingLibraryAnime(
@@ -207,13 +308,15 @@ class ScheduleRefreshWorker(
         return libraryAnime.filter { it.title.trim().lowercase() in titleCandidates }
     }
 
-    /** Queries the source's episode list and returns the observed delay in minutes, if plausible. */
+    /**
+     * Queries the source's episode list directly and returns the observed upload delay
+     * in minutes, if plausible. Used by the title-match fallback path.
+     */
     private suspend fun observeUploadDelay(
-        sourceManager: SourceManager,
+        source: Source,
         anime: Anime,
         entry: AiringScheduleEntry,
     ): Long? {
-        val source = sourceManager.get(anime.source) ?: return null
         val episodes = runCatching { source.getEpisodeList(anime.toSAnime()) }.getOrNull() ?: return null
         val matchingEpisode = episodes.firstOrNull { abs(it.episode_number - entry.episode) < 0.01f } ?: return null
         val uploadDate = matchingEpisode.date_upload
