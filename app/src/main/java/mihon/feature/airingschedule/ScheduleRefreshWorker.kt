@@ -105,7 +105,7 @@ class ScheduleRefreshWorker(
      * most recently aired episode that aired at or before [nowEpoch], within the last 48 hours.
      * Returns null when no suitable entry exists.
      */
-    private fun findNearestRecentAirTime(nowEpoch: Long): Long? {
+    private suspend fun findNearestRecentAirTime(nowEpoch: Long): Long? {
         val cache = runCatching { ScheduleDataRefreshWorker.readCache(context) }.getOrNull()
             ?: return null
         val fortyEightHoursAgo = nowEpoch - 48 * 60 * 60L
