@@ -111,13 +111,10 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
                 allEntries = entries
                 hasLoaded = true
 
-                val delays = computeDelays()
-
                 rescheduleSeriesAlarms()
 
                 applyFilters(
                     entries = allEntries,
-                    delays = delays,
                     weekStart = weekStart.toLocalDate(),
                     weekEnd = weekEnd.toLocalDate(),
                 )
@@ -128,36 +125,26 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
     }
 
     /**
-     * Computes the current delay map from the tracker, using the user's chosen interval as
-     * a lookback window for the observation average.
+     * Computes the single delay (in minutes) to apply uniformly to every schedule entry,
+     * based on the user's selected interval option.
+     *
+     * - DELAY_N   → look at the latest N stored observations and return the maximum.
+     * - CUSTOM    → return the user-supplied fixed offset.
+     * - NEVER     → return null (no delay applied).
      */
-    private fun computeDelays(): Map<String, Long> {
-        if (!schedulePrefs.uploadDelayEnabled().get()) return emptyMap()
-        val interval = schedulePrefs.uploadDelayRefreshInterval().get()
-        if (interval == SchedulePreferences.UploadDelayInterval.CUSTOM ||
-            interval == SchedulePreferences.UploadDelayInterval.NEVER
-        ) return emptyMap()
-        val lookbackHours = UploadDelayTracker.lookbackHoursForInterval(interval)
-        return uploadDelayTracker.getDelays(lookbackHours)
-    }
-
-    /**
-     * Manual override: when the user has picked "Custom" for the upload-delay refresh interval,
-     * they've supplied a fixed delay themselves — that takes priority over any auto-learned
-     * per-source delay when computing expected upload time / countdown.
-     */
-    private fun computeManualDelayMinutes(): Long? {
+    private fun computeEffectiveDelayMinutes(): Long? {
         if (!schedulePrefs.uploadDelayEnabled().get()) return null
-        if (schedulePrefs.uploadDelayRefreshInterval().get() != SchedulePreferences.UploadDelayInterval.CUSTOM) {
-            return null
+        return when (val interval = schedulePrefs.uploadDelayRefreshInterval().get()) {
+            SchedulePreferences.UploadDelayInterval.NEVER -> null
+            SchedulePreferences.UploadDelayInterval.CUSTOM ->
+                SchedulePreferences.parseCustomDelayMinutes(schedulePrefs.customUploadDelayMinutes().get())
+            else -> {
+                val count = SchedulePreferences.intervalToCount(interval) ?: return null
+                uploadDelayTracker.getMaxDelayForCount(count)
+            }
         }
-        return SchedulePreferences.parseCustomDelayMinutes(schedulePrefs.customUploadDelayMinutes().get())
     }
 
-    /**
-     * The actual favourite/pinned source ids that carry *this specific* anime, resolved via the
-     * library-anime title match.
-     */
     private fun matchedSourcesFor(
         entry: AiringScheduleEntry,
         configuredSources: Set<String>,
@@ -168,40 +155,11 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
             entry.titleEnglish,
             entry.titleRomaji,
             entry.titleNative,
-        ).map { it.trim().lowercase() }
-        val candidateSources = titleCandidates.flatMap { librarySourcesByTitle[it].orEmpty() }.toSet()
-        return candidateSources.intersect(configuredSources)
-    }
-
-    /**
-     * Returns the delay to apply for an entry.
-     *
-     * Priority order:
-     *  1. Manual custom delay (if Refresh interval = Custom).
-     *  2. Auto-learned delay for the TRACKED (first-pinned) source, if that source carries
-     *     this specific anime in the user's library.
-     *
-     * The tracked source is always the first-pinned extension — no averaging across multiple
-     * sources is performed.
-     */
-    private fun priorityDelayFor(
-        matchedSources: Set<String>,
-        manualDelayMinutes: Long?,
-        delays: Map<String, Long>,
-        pinnedSources: Set<String>,
-        favoriteIds: Set<String>,
-    ): Long? {
-        manualDelayMinutes?.let { return it }
-        if (delays.isEmpty() || matchedSources.isEmpty()) return null
-        // delays only ever contains the single tracked source — return its delay if it
-        // matches this entry's source set, otherwise null.
-        for (sourceId in pinnedSources) {
-            if (sourceId in matchedSources) delays[sourceId]?.let { return it }
-        }
-        for (sourceId in favoriteIds) {
-            if (sourceId in matchedSources) delays[sourceId]?.let { return it }
-        }
-        return null
+        ).map { it.trim().lowercase() }.toSet()
+        return titleCandidates
+            .flatMap { title -> librarySourcesByTitle[title] ?: emptySet() }
+            .filter { it in configuredSources }
+            .toSet()
     }
 
     private fun filterEntries(
@@ -221,27 +179,19 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
 
     private fun groupByDelayAdjustedDay(
         entries: List<AiringScheduleEntry>,
-        configuredSources: Set<String>,
-        librarySourcesByTitle: Map<String, Set<String>>,
-        manualDelayMinutes: Long?,
-        delays: Map<String, Long>,
-        pinnedSources: Set<String>,
-        favoriteIds: Set<String>,
+        effectiveDelayMinutes: Long?,
         zone: ZoneId,
     ): Map<DayOfWeek, List<AiringScheduleEntry>> = entries.groupBy { entry ->
-        val matchedSources = if (configuredSources.isNotEmpty()) {
-            matchedSourcesFor(entry, configuredSources, librarySourcesByTitle)
+        val airTime = if (effectiveDelayMinutes != null) {
+            entry.airingAt + (effectiveDelayMinutes * 60L)
         } else {
-            emptySet()
+            entry.airingAt
         }
-        val priorityDelay = priorityDelayFor(matchedSources, manualDelayMinutes, delays, pinnedSources, favoriteIds)
-        val airTime = if (priorityDelay != null) entry.airingAt + (priorityDelay * 60L) else entry.airingAt
         ZonedDateTime.ofInstant(Instant.ofEpochSecond(airTime), zone).dayOfWeek
     }
 
     private fun applyFilters(
         entries: List<AiringScheduleEntry> = allEntries,
-        delays: Map<String, Long> = computeDelays(),
         weekStart: LocalDate? = mutableState.value.weekStartDate,
         weekEnd: LocalDate? = mutableState.value.weekEndDate,
     ) {
@@ -252,18 +202,15 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
         val autoAdd = schedulePrefs.autoAddFromPinnedSources().get()
         val pinnedSources = sourcePreferences.pinnedSources().get()
         val librarySourcesByTitle = mutableState.value.librarySourcesByTitle
-        val manualDelayMinutes = computeManualDelayMinutes()
         val configuredSources = favoriteIds + pinnedSources
+
+        // Single global delay applied to every entry.
+        val effectiveDelayMinutes = computeEffectiveDelayMinutes()
 
         val filtered = filterEntries(entries, showAdult, showOnlyFavorites, configuredSources, librarySourcesByTitle)
         val grouped = groupByDelayAdjustedDay(
             entries = filtered,
-            configuredSources = configuredSources,
-            librarySourcesByTitle = librarySourcesByTitle,
-            manualDelayMinutes = manualDelayMinutes,
-            delays = delays,
-            pinnedSources = pinnedSources,
-            favoriteIds = favoriteIds,
+            effectiveDelayMinutes = effectiveDelayMinutes,
             zone = ZoneId.systemDefault(),
         )
 
@@ -274,8 +221,10 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
                 weekStartDate = weekStart,
                 weekEndDate = weekEnd,
                 titleLanguage = titleLang,
-                sourceDelays = delays,
-                manualDelayMinutes = manualDelayMinutes,
+                // sourceDelays is no longer used for per-source lookup;
+                // pass emptyMap() so existing ScheduleAnimeCard falls through to manualDelayMinutes.
+                sourceDelays = emptyMap(),
+                manualDelayMinutes = effectiveDelayMinutes,
                 favoriteSourceIds = favoriteIds,
                 pinnedSourceIds = pinnedSources,
                 autoAddFromPinnedSources = autoAdd,
@@ -295,27 +244,6 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
         }
     }
 
-    /**
-     * Resolves the effective delay for a given [entry] based on the current state.
-     * Used when scheduling alarms so they fire at the delay-adjusted time.
-     */
-    private fun effectiveDelayFor(entry: AiringScheduleEntry): Long? {
-        val state = mutableState.value
-        val manualDelay = computeManualDelayMinutes()
-        if (manualDelay != null) return manualDelay
-        val configuredSources = state.favoriteSourceIds + state.pinnedSourceIds
-        if (configuredSources.isEmpty() || state.sourceDelays.isEmpty()) return null
-        val matchedSources = matchedSourcesFor(entry, configuredSources, state.librarySourcesByTitle)
-        return priorityDelayFor(
-            matchedSources,
-            manualDelayMinutes = null,
-            delays = state.sourceDelays,
-            pinnedSources = state.pinnedSourceIds,
-            favoriteIds = state.favoriteSourceIds,
-        )
-    }
-
-    /** Toggles a single alert for the next upcoming episode of this anime. */
     fun toggleNotifyOnce(entry: AiringScheduleEntry) {
         val key = entry.mediaId.toString()
         val current = schedulePrefs.notifyOnceMediaIds().get()
@@ -324,8 +252,7 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
             schedulePrefs.notifyOnceMediaIds().set(current - key)
             ScheduleNotifications.cancel(application, entry)
         } else {
-            val delayMinutes = effectiveDelayFor(entry)
-            if (ScheduleNotifications.ensureScheduled(application, entry, delayMinutes)) {
+            if (ScheduleNotifications.ensureScheduled(application, entry)) {
                 schedulePrefs.notifyOnceMediaIds().set(current + key)
                 schedulePrefs.notifySeriesMediaIds().set(seriesCurrent - key)
             }
@@ -333,7 +260,6 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
         applyFilters()
     }
 
-    /** Toggles recurring alerts for every future episode of this anime until it finishes airing. */
     fun toggleNotifySeries(entry: AiringScheduleEntry) {
         val key = entry.mediaId.toString()
         val seriesCurrent = schedulePrefs.notifySeriesMediaIds().get()
@@ -354,10 +280,7 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
         if (seriesIds.isEmpty()) return
         allEntries
             .filter { it.mediaId.toString() in seriesIds && !it.hasAired() }
-            .forEach { entry ->
-                val delayMinutes = effectiveDelayFor(entry)
-                ScheduleNotifications.ensureScheduled(application, entry, delayMinutes)
-            }
+            .forEach { ScheduleNotifications.ensureScheduled(application, it) }
     }
 
     fun selectDay(day: DayOfWeek) {
@@ -366,7 +289,7 @@ class AiringScheduleScreenModel : StateScreenModel<AiringScheduleScreenModel.Sta
 
     fun clearLearnedDelays() {
         uploadDelayTracker.clearAllDelays()
-        applyFilters(delays = emptyMap())
+        applyFilters()
     }
 
     data class State(

@@ -7,12 +7,33 @@ class SchedulePreferences(
     private val preferenceStore: PreferenceStore,
 ) {
     enum class TitleLanguage { USER_PREFERRED, ENGLISH, ROMAJI, NATIVE }
-    enum class UploadDelayInterval { THIRTY_MIN, ONE_HOUR, TWO_HOURS, SIX_HOURS, TWELVE_HOURS, CUSTOM, NEVER }
-    enum class AutoRefreshFrequency { EVERY_1_DAY, EVERY_2_DAYS, EVERY_3_DAYS, EVERY_4_DAYS, EVERY_5_DAYS, EVERY_6_DAYS, EVERY_7_DAYS }
+
+    /**
+     * Upload delay interval options.
+     * DELAY_3/7/14/21 → look at the latest N stored delay observations and use the maximum.
+     * CUSTOM → user supplies a fixed offset in minutes.
+     * NEVER → no delay applied; no background tracking.
+     */
+    enum class UploadDelayInterval { DELAY_3, DELAY_7, DELAY_14, DELAY_21, CUSTOM, NEVER }
+
+    enum class AutoRefreshFrequency {
+        EVERY_1_DAY, EVERY_2_DAYS, EVERY_3_DAYS, EVERY_4_DAYS,
+        EVERY_5_DAYS, EVERY_6_DAYS, EVERY_7_DAYS,
+    }
 
     fun favoriteSourceIds() = preferenceStore.getStringSet(
         "schedule_favorite_source_ids",
         emptySet(),
+    )
+
+    /**
+     * The source ID of the very first extension the user ever selected in Favorite Sources.
+     * This is the only extension whose Latest feed is continuously observed for upload-delay
+     * tracking. Set once when the set goes from empty → non-empty; never changed afterward.
+     */
+    fun firstTrackedSourceId() = preferenceStore.getString(
+        "schedule_first_tracked_source_id",
+        "",
     )
 
     fun showOnlyFavoriteSources() = preferenceStore.getBoolean(
@@ -37,24 +58,27 @@ class SchedulePreferences(
 
     fun uploadDelayRefreshInterval() = preferenceStore.getEnum(
         "schedule_upload_delay_interval",
-        UploadDelayInterval.ONE_HOUR,
+        UploadDelayInterval.NEVER,
     )
 
     /**
-     * User-entered manual upload delay, in minutes (stored as a string so it can back an
-     * [eu.kanade.presentation.more.settings.Preference.PreferenceItem.EditTextPreference]),
-     * used when [uploadDelayRefreshInterval] is set to [UploadDelayInterval.CUSTOM]. Added to
-     * the official AniList air time to shift the displayed expected upload time and episode
-     * countdown, in place of the auto-learned per-source delay.
+     * User-entered manual upload delay in minutes, used when [uploadDelayRefreshInterval]
+     * is set to [UploadDelayInterval.CUSTOM]. A fixed offset added to every episode's
+     * AniList air time to compute the expected upload time and countdown.
      */
     fun customUploadDelayMinutes() = preferenceStore.getString(
         "schedule_custom_upload_delay_minutes",
         "60",
     )
 
-    fun sourceUploadDelays() = preferenceStore.getString(
-        "schedule_source_upload_delays",
-        "{}",
+    /**
+     * A stable "last-seen" key derived from the first item in the tracked extension's
+     * Latest feed (e.g. a URL or title hash). Used to detect when a genuinely new episode
+     * appears between worker runs without re-counting the same entry twice.
+     */
+    fun lastSeenLatestEpisodeKey() = preferenceStore.getString(
+        "schedule_last_seen_latest_episode_key",
+        "",
     )
 
     fun lastDelayCheckTime() = preferenceStore.getLong(
@@ -100,40 +124,18 @@ class SchedulePreferences(
         emptySet(),
     )
 
-    /**
-     * The source ID of the FIRST pinned extension selected for auto upload-delay tracking.
-     * Only this one source is tracked; all others are ignored during auto-delay learning.
-     * Set automatically by [mihon.feature.airingschedule.ScheduleRefreshWorker] based on
-     * which source appears first in [pinnedSourcesOrdered].
-     */
-    fun trackedPinnedSourceId() = preferenceStore.getString(
-        "schedule_tracked_pinned_source_id",
-        "",
-    )
-
-    /**
-     * JSON array of pinned source IDs in the order they were first seen pinned, e.g. ["123","456"].
-     * Maintained by [mihon.feature.airingschedule.ScheduleRefreshWorker] so that even if the app
-     * was closed for days, the first-pinned source is always correctly identified on the next run.
-     */
-    fun pinnedSourcesOrdered() = preferenceStore.getString(
-        "schedule_pinned_sources_ordered",
-        "[]",
-    )
-
-    /**
-     * Compact time-series JSON for the auto-learned upload delay of the tracked pinned source.
-     * Format: {"src":"<id>","bh":<baseHour>,"obs":[[hourOffset,avgDelayMins],...],"grace":[[...]]}
-     * Max size ≈ 4 KB for a full 14+7 day cycle at hourly bucketing.
-     */
-    fun delayObservationsCompact() = preferenceStore.getString(
-        "schedule_delay_obs_compact",
-        "",
-    )
-
     companion object {
-        /** Parses [customUploadDelayMinutes]'s raw string, clamped to a sane range. Falls back to 0 (no shift) if invalid. */
+        /** Parses [customUploadDelayMinutes]'s raw string, clamped to a sane range. */
         fun parseCustomDelayMinutes(raw: String): Long =
             raw.trim().toLongOrNull()?.coerceIn(-24 * 60L, 24 * 60L) ?: 0L
+
+        /** Returns the observation count N for DELAY_N interval options, or null. */
+        fun intervalToCount(interval: UploadDelayInterval): Int? = when (interval) {
+            UploadDelayInterval.DELAY_3 -> 3
+            UploadDelayInterval.DELAY_7 -> 7
+            UploadDelayInterval.DELAY_14 -> 14
+            UploadDelayInterval.DELAY_21 -> 21
+            else -> null
+        }
     }
 }
